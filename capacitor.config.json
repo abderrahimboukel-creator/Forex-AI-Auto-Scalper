@@ -1,0 +1,6 @@
+{
+  "appId": "com.forexaiscalper.app",
+  "appName": "FOREX AI AUTO SCALPER",
+  "webDir": "www",
+  "bundledWebRuntime": false
+}
