@@ -1441,9 +1441,19 @@ const RiskManagementEngine = {
     if (openPositions.some(p => p.symbol === candidate.symbol)) {
       return { allowed: false, reason: `توجد صفقة مفتوحة على ${candidate.symbol}` };
     }
+    // Prevent immediate re-entry into a symbol just manually/automatically closed.
+    // Other qualified symbols remain available for execution.
+    const lastClosedAt = engineState.lastClosedAtBySymbol?.[candidate.symbol] || 0;
+    if (lastClosedAt && now - lastClosedAt < settings.cooldown * 1000) {
+      const rem = Math.ceil((settings.cooldown * 1000 - (now - lastClosedAt)) / 1000);
+      return { allowed: false, reason: `تهدئة إعادة الدخول على ${candidate.symbol} (${rem}s)` };
+    }
     const [baseCcy, quoteCcy] = candidate.symbol.split('/');
-    if (openPositions.filter(p => p.symbol.includes(baseCcy)).length >= 2 || openPositions.filter(p => p.symbol.includes(quoteCcy)).length >= 2) {
-      return { allowed: false, reason: `تجاوز حد التعرض للعملة (${baseCcy}/${quoteCcy})` };
+    // Keep currency concentration control, but scale it with the user's
+    // configured portfolio size instead of the old hard-coded limit of 2.
+    const perCurrencyLimit = Math.max(2, Math.ceil(settings.maxOpenTrades / 2));
+    if (openPositions.filter(p => p.symbol.includes(baseCcy)).length >= perCurrencyLimit || openPositions.filter(p => p.symbol.includes(quoteCcy)).length >= perCurrencyLimit) {
+      return { allowed: false, reason: `بلغ حد التعرض للعملة ${perCurrencyLimit} صفقات (${baseCcy}/${quoteCcy})` };
     }
     if (engineState.todayTradesCount >= settings.maxTradesPerDay) {
       return { allowed: false, reason: `الحد اليومي للصفقات (${settings.maxTradesPerDay})` };
@@ -1698,7 +1708,8 @@ const App = {
       marketClosedMessage: '',
       todayTradesCount: 0,
       consecutiveLosses: 0,
-      lastTradeOpenedAt: 0
+      lastTradeOpenedAt: 0,
+      lastClosedAtBySymbol: {}
     };
     if (keepLogEntry) {
       this.log('SYSTEM', 'SESSION', `تمت تهيئة جلسة جديدة برصيد $${bal.toFixed(2)}.`);
@@ -2054,6 +2065,8 @@ const App = {
     };
 
     this.openPositions.splice(idx, 1);
+    this.engineState.lastClosedAtBySymbol ||= {};
+    this.engineState.lastClosedAtBySymbol[pos.symbol] = Date.now();
     this.tradeHistory.unshift(closedRecord);
 
     this.account.balance = +(this.account.balance + netPnL).toFixed(2);
@@ -2724,7 +2737,7 @@ const UI = {
         <td class="py-2.5 px-2 text-center">${dirBadge}</td>
         <td class="py-2.5 px-2 text-center"><span class="px-2 py-0.5 rounded border font-bold ltr-num ${scoreColor}">${r.score}/100</span></td>
         <td class="py-2.5 px-3 text-[11px] ${r.rejectedReason ? 'text-slate-400' : 'text-emerald-400 font-bold'}">
-          ${r.rejectedReason ? r.rejectedReason : '✅ مؤهل للتنفيذ الآلي'}
+          ${r.rejectedReason ? r.rejectedReason : '✅ إشارة مستوفية للدرجة؛ التنفيذ النهائي يخضع لفحص المخاطر والهامش والتعرض'}
         </td>
       </tr>`;
     }).join('');
