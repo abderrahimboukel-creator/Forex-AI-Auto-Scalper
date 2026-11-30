@@ -327,8 +327,18 @@
             <span class="text-emerald-400">Score: <b id="ind-score">--</b></span>
           </div>
 
-          <div class="relative w-full h-[290px] bg-terminal-bg rounded-lg border border-terminal-border overflow-hidden">
-            <canvas id="price-chart-canvas" class="w-full h-full block"></canvas>
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2 text-[11px]">
+            <div class="flex items-center gap-1">
+              <button type="button" onclick="UI.zoomPriceChart(1)" class="px-2.5 py-1.5 rounded bg-terminal-card border border-terminal-border text-white">تكبير +</button>
+              <button type="button" onclick="UI.zoomPriceChart(-1)" class="px-2.5 py-1.5 rounded bg-terminal-card border border-terminal-border text-white">تصغير −</button>
+              <button type="button" onclick="UI.changeCandleWidth(1)" class="px-2.5 py-1.5 rounded bg-terminal-card border border-terminal-border text-white">عرض الشمعة +</button>
+              <button type="button" onclick="UI.changeCandleWidth(-1)" class="px-2.5 py-1.5 rounded bg-terminal-card border border-terminal-border text-white">عرض الشمعة −</button>
+              <button type="button" onclick="UI.resetPriceChartView()" class="px-2.5 py-1.5 rounded bg-terminal-card border border-terminal-border text-slate-300">إعادة ضبط</button>
+            </div>
+            <span class="text-slate-500">اسحب الرسم يميناً ويساراً للتنقل بين الشموع · استخدم عجلة الفأرة للتكبير</span>
+          </div>
+          <div id="price-chart-viewport" class="relative w-full h-[290px] bg-terminal-bg rounded-lg border border-terminal-border overflow-hidden" style="touch-action:none;">
+            <canvas id="price-chart-canvas" class="w-full h-full block" style="touch-action:none;cursor:grab;"></canvas>
           </div>
         </div>
 
@@ -1172,9 +1182,9 @@ const MarketDataEngine = {
 
       ws.onclose = () => {
         finishFullScan();
-        if (App.autoTradingRequested && !App.engineState.safetyLock) {
+        if (App.autoTradingRequested) {
           this.feedStatus = 'RECONNECTING';
-          App.handleMarketClosedAfterScan('انقطع اتصال WebSocket مع Twelve Data. ستتم إعادة المحاولة تلقائياً.');
+          App.handleMarketClosedAfterScan('انقطع اتصال مزود الأسعار الحية. هذا لا يثبت أن سوق الفوركس مغلق؛ تحقق من الاتصال ومفتاح API واشتراك Twelve Data.');
         }
       };
     });
@@ -1404,7 +1414,7 @@ const RiskManagementEngine = {
     return 9.2;
   },
 
-  validateAndSizeTrade(candidate, account, openPositions, settings, engineState) {
+  validateAndSizeTrade(candidate, account, openPositions, settings, engineState, options = {}) {
     if (!MarketDataEngine.allPairsScanComplete) {
       return { allowed: false, reason: 'بانتظار اكتمال فحص جميع الأزواج أولاً.' };
     }
@@ -1419,7 +1429,9 @@ const RiskManagementEngine = {
       return { allowed: false, reason: 'وضع حظر الأخبار مفعل.' };
     }
     const now = Date.now();
-    if (now - engineState.lastTradeOpenedAt < settings.cooldown * 1000) {
+    // Cooldown separates scan batches, but must not prevent filling several
+    // eligible slots during the same batch when the user allows multiple trades.
+    if (!options.ignoreCooldown && now - engineState.lastTradeOpenedAt < settings.cooldown * 1000) {
       const rem = Math.ceil((settings.cooldown * 1000 - (now - engineState.lastTradeOpenedAt)) / 1000);
       return { allowed: false, reason: `فترة التهدئة (${rem}s)` };
     }
@@ -1582,7 +1594,7 @@ const App = {
   reconnectTimer: null,
   reconnectAttempt: 0,
   reconnectInProgress: false,
-  feedState: 'OFF',
+  feedState: 'IDLE',
   marketClosedNotified: false,
 
   settings: {
@@ -1723,116 +1735,129 @@ const App = {
     if (this.autoTradingRequested || this.isRunning) {
       this.stopAutoTrading('تم إيقاف التداول الآلي بواسطة المستخدم.');
     } else {
-      this.autoTradingRequested = true;
-      this.reconnectAttempt = 0;
-      this.startAutoTrading();
+      this.startAutoTrading({ manual: true });
     }
   },
 
-  scheduleReconnect(reason = 'بانتظار عودة بث الأسعار الحية.') {
+  scheduleReconnect(reason = 'بانتظار عودة بث الأسعار الحية') {
     if (!this.autoTradingRequested || this.engineState.safetyLock || this.reconnectTimer) return;
-    this.feedState = 'RECONNECTING';
-    this.isRunning = true;
-    this.stopMonitorLoop();
-    MarketDataEngine.feedStatus = 'RECONNECTING';
     const delays = [5000, 10000, 20000, 40000, 60000];
     const delay = delays[Math.min(this.reconnectAttempt, delays.length - 1)];
-    this.reconnectAttempt++;
-    UI.setPipelineStage('RECONNECTING', 'step-scan');
+    this.reconnectAttempt += 1;
+    this.feedState = 'RECONNECTING';
+    MarketDataEngine.feedStatus = 'RECONNECTING';
+    this.engineState.marketClosedMessage = reason;
+    UI.setPipelineStage('RECONNECTING / WAITING FOR LIVE FEED', 'step-scan');
     UI.updateHeaderStatus();
-    UI.refreshAll();
-    this.log('RISK', 'MARKET-STATUS', `⏳ ${reason} إعادة المحاولة خلال ${Math.round(delay / 1000)} ثانية.`);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.autoTradingRequested && !this.engineState.safetyLock) this.startAutoTrading({ retry: true });
+      if (this.autoTradingRequested && !this.engineState.safetyLock) {
+        this.startAutoTrading({ retry: true });
+      }
     }, delay);
+    this.log('SYSTEM', 'AUTO-RECONNECT', `إعادة محاولة الاتصال بعد ${Math.round(delay / 1000)} ثانية.`);
   },
 
   async startAutoTrading(options = {}) {
     const isRetry = !!options.retry;
     if (this.reconnectInProgress) return;
     if (this.engineState.safetyLock) {
-      this.autoTradingRequested = false;
-      this.isRunning = false;
-      this.feedState = 'OFF';
+      if (this.autoTradingRequested) this.stopAutoTrading('تم إلغاء إعادة الاتصال بسبب قفل الأمان.');
       UI.toast('قفل الأمان (Safety Lock) مفعل. أعد ضبطه أولاً.', 'error');
-      UI.updateHeaderStatus();
       return;
     }
     const activePairs = PAIRS_CATALOG.filter(p => this.settings.activePairs[p.symbol]);
     if (!activePairs.length) {
-      this.autoTradingRequested = false;
-      this.isRunning = false;
-      UI.toast('فعّل زوج عملات واحداً على الأقل في الإعدادات.', 'warn');
-      UI.updateHeaderStatus();
+      if (!isRetry) UI.toast('فعّل زوج عملات واحداً على الأقل في الإعدادات.', 'warn');
+      if (isRetry) this.scheduleReconnect('لا توجد أزواج مفعلة؛ تحقق من إعدادات الأزواج.');
       return;
     }
     if (!this.settings.liveApiKey || !this.settings.liveApiKey.trim()) {
+      if (!isRetry) {
+        UI.switchTab('settings');
+        UI.toast('أدخل Twelve Data API Key في الإعدادات لجلب أسعار الفوركس الحية.', 'warn');
+      }
       this.autoTradingRequested = false;
       this.isRunning = false;
-      UI.switchTab('settings');
-      UI.toast('أدخل Twelve Data API Key في الإعدادات لجلب أسعار الفوركس الحية.', 'warn');
+      this.feedState = 'IDLE';
       UI.updateHeaderStatus();
       return;
     }
 
-    this.autoTradingRequested = true;
-    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    if (!isRetry) {
+      this.autoTradingRequested = true;
+      this.startedAt = Date.now();
+      this.reconnectAttempt = 0;
+      this.marketClosedNotified = false;
+    }
+    if (!this.autoTradingRequested) return;
+
     this.reconnectInProgress = true;
-    this.stopMonitorLoop();
-    this.isRunning = true;
-    this.feedState = 'RECONNECTING';
-    if (!this.startedAt) this.startedAt = Date.now();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.isRunning = true; // ON means user intent remains active, even while feed is reconnecting.
+    this.feedState = 'CONNECTING';
     this.engineState.marketClosedMessage = '';
+    this.stopMonitorLoop();
+    MarketDataEngine.disconnectLive();
+    MarketDataEngine.feedStatus = 'CONNECTING';
     UI.setPipelineStage('SCANNING ALL PAIRS', 'step-scan');
     UI.updateHeaderStatus();
-    if (!isRetry) this.log('SYSTEM', 'AUTO-ENGINE', `🟢 تم تفعيل التداول الآلي — جاري فحص جميع الأزواج المفعلة (${activePairs.length}) قبل اتخاذ أي قرار...`);
+    if (!isRetry) {
+      this.log('SYSTEM', 'AUTO-ENGINE', `🟢 تم تفعيل التداول الآلي — جاري فحص ${activePairs.length} زوجاً مفعلاً...`);
+    } else {
+      this.log('SYSTEM', 'AUTO-RECONNECT', 'محاولة تلقائية جديدة للاتصال بـ Twelve Data...');
+    }
 
     try {
       const scanSummary = await MarketDataEngine.connectAndScanPairs(this.settings.liveApiKey, activePairs);
+      if (!this.autoTradingRequested) return;
       this.runScannerAnalysis();
       UI.refreshAll();
 
-      // Keep the trading engine fail-safe, but do not infer market closure
-      // merely because prices did not change during the short scan window.
       if (scanSummary.liveCount === 0 || !MarketDataEngine.areActivePairsReceivingLiveTicks(15000)) {
         const detail = Object.entries(scanSummary.pairCheckErrors || {}).map(([k,v]) => `${k}: ${v}`).join(' | ');
-        this.handleMarketClosedAfterScan(
-          `لم تصل أي تحديثات أسعار حية من Twelve Data خلال الفحص. هذا لا يعني بالضرورة أن السوق مغلق. ${detail}`
-        );
-        return;
+        throw new Error(`لم تصل تحديثات أسعار حية مؤكدة من Twelve Data. ${detail}`);
       }
 
-      this.engineState.marketClosedMessage = '';
-      this.feedState = 'LIVE';
       this.reconnectAttempt = 0;
+      this.feedState = 'LIVE';
+      this.engineState.marketClosedMessage = '';
       this.marketClosedNotified = false;
-      this.log(
-        'SYSTEM', 'ALL-PAIRS-CHECK',
-        `✅ اتصال الأسعار الحية يعمل: تم استقبال تحديثات من ${scanSummary.liveCount} زوجاً من أصل ${activePairs.length}.`
-      );
+      MarketDataEngine.feedStatus = 'LIVE DATA';
+      this.log('SYSTEM', 'ALL-PAIRS-CHECK',
+        `✅ عادت الأسعار الحية: تم استقبال تحديثات من ${scanSummary.liveCount} زوجاً من أصل ${activePairs.length}.`);
       this.startMonitorLoop();
       UI.updateHeaderStatus();
       this.activeEngineStep();
     } catch (err) {
-      this.runScannerAnalysis();
-      UI.refreshAll();
-      this.handleMarketClosedAfterScan(`تعذر تأكيد بث الأسعار الحية: ${err.message}. ستتم إعادة المحاولة تلقائياً ما دام التداول الآلي مفعّلاً.`);
+      if (this.autoTradingRequested) {
+        this.handleMarketClosedAfterScan(`تعذر تأكيد بث الأسعار الحية: ${err.message}. سيبقى التداول الآلي مفعلاً وستتم إعادة المحاولة تلقائياً.`);
+      }
     } finally {
       this.reconnectInProgress = false;
     }
   },
 
   handleMarketClosedAfterScan(msg) {
-    if (!this.autoTradingRequested || this.engineState.safetyLock) return;
+    if (!this.autoTradingRequested) return;
+    this.isRunning = true; // Keep AUTO ON; only the live-feed-dependent engine actions pause.
+    this.feedState = 'RECONNECTING';
     this.stopMonitorLoop();
     MarketDataEngine.disconnectLive();
-    this.feedState = 'RECONNECTING';
     MarketDataEngine.feedStatus = 'RECONNECTING';
     this.engineState.marketClosedMessage = msg;
-    UI.setPipelineStage('RECONNECTING', 'step-scan');
+    UI.setPipelineStage('RECONNECTING / WAITING FOR LIVE FEED', 'step-scan');
     UI.updateHeaderStatus();
     UI.refreshAll();
+
+    if (!this.marketClosedNotified) {
+      this.marketClosedNotified = true;
+      this.log('RISK', 'MARKET-STATUS', `🔕 ${msg}`);
+      UI.toast('انقطع بث الأسعار الحية؛ التداول الآلي ما زال ON وسيعيد الاتصال تلقائياً.', 'warn');
+    }
     this.scheduleReconnect(msg);
   },
 
@@ -1863,10 +1888,13 @@ const App = {
   stopAutoTrading(reason = 'تم إيقاف التداول الآلي.') {
     this.autoTradingRequested = false;
     this.isRunning = false;
-    this.feedState = 'OFF';
+    this.feedState = 'IDLE';
     this.reconnectAttempt = 0;
     this.reconnectInProgress = false;
-    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.startedAt = null;
     this.stopMonitorLoop();
     MarketDataEngine.disconnectLive();
@@ -1901,7 +1929,7 @@ const App = {
 
     const liveFresh = MarketDataEngine.areActivePairsReceivingLiveTicks(15000);
     if (!liveFresh) {
-      this.handleMarketClosedAfterScan('توقفت تحديثات الأسعار الحية أو أصبحت قديمة. تم تعليق فتح الصفقات حتى عودة البث.');
+      this.handleMarketClosedAfterScan('توقفت تحديثات الأسعار الحية أو أصبحت قديمة. أوقف المحرك التداول احتياطياً، لكن ذلك لا يثبت أن السوق مغلق.');
       return;
     }
 
@@ -1924,11 +1952,10 @@ const App = {
     const topCandidate = this.scannerResults[0] || null;
     UI.updateTopCandidateCard(topCandidate);
 
-    // Evaluate every ranked candidate, not only the single highest-scoring pair.
-    // A top-ranked pair may be blocked by spread, ATR, exposure, or an existing
-    // position while another pair is still eligible.
-    let selectedCandidate = null;
-    let selectedRisk = null;
+    // Fill as many available position slots as possible in this scan cycle.
+    // The configured maxOpenTrades is a ceiling; every order still passes all
+    // existing signal, exposure, daily-limit, safety and free-margin checks.
+    let openedCount = 0;
     let lastBlockReason = '';
     const eligibleCandidates = this.scannerResults.filter(candidate =>
       candidate &&
@@ -1937,49 +1964,63 @@ const App = {
     );
 
     for (const candidate of eligibleCandidates) {
+      if (this.openPositions.length >= this.settings.maxOpenTrades) break;
+
       const riskCheck = RiskManagementEngine.validateAndSizeTrade(
-        candidate, this.account, this.openPositions, this.settings, this.engineState
+        candidate,
+        this.account,
+        this.openPositions,
+        this.settings,
+        this.engineState,
+        { ignoreCooldown: openedCount > 0 }
       );
-      if (riskCheck.allowed) {
-        selectedCandidate = candidate;
-        selectedRisk = riskCheck;
-        break;
+
+      if (!riskCheck.allowed) {
+        lastBlockReason = `${candidate.symbol}: ${riskCheck.reason || 'رفض فحص المخاطر'}`;
+        continue;
       }
-      lastBlockReason = `${candidate.symbol}: ${riskCheck.reason || 'رفض فحص المخاطر'}`;
+
+      const newPos = PositionManager.openPosition(candidate, riskCheck);
+      this.openPositions.push(newPos);
+      this.engineState.lastTradeOpenedAt = Date.now();
+      this.engineState.todayTradesCount++;
+      openedCount++;
+
+      // Recompute free margin immediately so the next candidate is sized
+      // against the remaining margin, not the stale pre-order balance.
+      this.recalculateAccountMetrics();
+
+      this.log(
+        'TRADE', newPos.symbol,
+        `فتح صفقة حية ${newPos.direction} | Lot: ${newPos.lot} | Entry: ${newPos.entryPrice} | SL: ${newPos.sl} | TP: ${newPos.tp} | Score: ${newPos.score}/100`
+      );
     }
 
-    if (!selectedCandidate) {
-      UI.setPipelineStage(
-        eligibleCandidates.length ? 'RISK / EXPOSURE FILTER' : 'WAITING FOR VALID SIGNAL',
-        'step-score'
-      );
-      const diagnostic = eligibleCandidates.length
-        ? `لا توجد صفقة مؤهلة حالياً: ${lastBlockReason || 'جميع المرشحين رُفضوا بفحص المخاطر.'}`
-        : (topCandidate
-            ? `لا توجد إشارة تحقق الحد الأدنى ${this.settings.minScore}/100. أفضل نتيجة: ${topCandidate.symbol} ${topCandidate.score}/100 — ${topCandidate.rejectedReason || 'الدرجة غير كافية'}.`
-            : 'لا توجد نتائج تحليل صالحة؛ تحقق من وصول بيانات الأسعار والشموع.');
-      const now = Date.now();
-      if (!this.lastNoTradeDiagnosticAt || now - this.lastNoTradeDiagnosticAt >= 30000) {
-        this.lastNoTradeDiagnosticAt = now;
-        this.log('SYSTEM', 'SIGNAL-FILTER', diagnostic);
-      }
-      UI.refreshLiveViews();
+    if (openedCount > 0) {
+      UI.setPipelineStage('EXECUTING ORDERS', 'step-exec');
+      UI.toast(`🤖 تم فتح ${openedCount} صفقة جديدة. المفتوح الآن: ${this.openPositions.length} / ${this.settings.maxOpenTrades}`, 'success');
+      this.recalculateAccountMetrics();
+      UI.refreshAll();
       return;
     }
 
-    UI.setPipelineStage('EXECUTING ORDER', 'step-exec');
-    const newPos = PositionManager.openPosition(selectedCandidate, selectedRisk);
-    this.openPositions.push(newPos);
-    this.engineState.lastTradeOpenedAt = Date.now();
-    this.engineState.todayTradesCount++;
+    if (!eligibleCandidates.length) {
+      UI.setPipelineStage('WAITING FOR VALID SIGNAL', 'step-score');
+    } else {
+      UI.setPipelineStage('RISK / EXPOSURE FILTER', 'step-score');
+    }
 
-    this.log(
-      'TRADE', newPos.symbol,
-      `فتح صفقة حية ${newPos.direction} | Lot: ${newPos.lot} | Entry: ${newPos.entryPrice} | SL: ${newPos.sl} | TP: ${newPos.tp} | Score: ${newPos.score}/100`
-    );
-    UI.toast(`🤖 فتح صفقة حية: ${newPos.direction} ${newPos.symbol} (Score ${newPos.score})`, 'success');
-    this.recalculateAccountMetrics();
-    UI.refreshAll();
+    const diagnostic = eligibleCandidates.length
+      ? `لا توجد صفقة مؤهلة حالياً: ${lastBlockReason || 'جميع المرشحين رُفضوا بفحص المخاطر.'}`
+      : (topCandidate
+          ? `لا توجد إشارة تحقق الحد الأدنى ${this.settings.minScore}/100. أفضل نتيجة: ${topCandidate.symbol} ${topCandidate.score}/100 — ${topCandidate.rejectedReason || 'الدرجة غير كافية'}.`
+          : 'لا توجد نتائج تحليل صالحة؛ تحقق من وصول بيانات الأسعار والشموع.');
+    const now = Date.now();
+    if (!this.lastNoTradeDiagnosticAt || now - this.lastNoTradeDiagnosticAt >= 30000) {
+      this.lastNoTradeDiagnosticAt = now;
+      this.log('SYSTEM', 'SIGNAL-FILTER', diagnostic);
+    }
+    UI.refreshLiveViews();
   },
 
   runScannerAnalysis() {
@@ -2185,11 +2226,17 @@ const UI = {
   currentTab: 'dashboard',
   selectedChartPair: 'EUR/USD',
   selectedChartTF: 'M1',
+  chartVisibleCount: 65,
+  chartOffset: 0,
+  candleBodyScale: 0.72,
+  chartDrag: null,
+  chartEventsBound: false,
 
   initControls() {
     const sel = document.getElementById('chart-pair-select');
     sel.innerHTML = PAIRS_CATALOG.map(p => `<option value="${p.symbol}">${p.symbol} (${p.category})</option>`).join('');
     sel.value = this.selectedChartPair;
+    this.bindPriceChartInteractions();
     this.populateSettingsForm();
   },
 
@@ -2205,11 +2252,13 @@ const UI = {
 
   onChartPairChange(symbol) {
     this.selectedChartPair = symbol;
+    this.chartOffset = 0;
     this.renderPriceChart();
   },
 
   setChartTF(tf) {
     this.selectedChartTF = tf;
+    this.chartOffset = 0;
     document.querySelectorAll('.tf-btn').forEach(b => {
       b.classList.remove('bg-blue-600', 'text-white', 'font-bold');
       b.classList.add('bg-terminal-card', 'text-slate-300');
@@ -2220,6 +2269,54 @@ const UI = {
       activeBtn.classList.add('bg-blue-600', 'text-white', 'font-bold');
     }
     this.renderPriceChart();
+  },
+
+  zoomPriceChart(direction) {
+    const minCount = 12, maxCount = 240;
+    this.chartVisibleCount = Math.max(minCount, Math.min(maxCount,
+      this.chartVisibleCount + (direction > 0 ? -10 : 10)));
+    this.renderPriceChart();
+  },
+
+  changeCandleWidth(direction) {
+    this.candleBodyScale = Math.max(0.25, Math.min(1.35, this.candleBodyScale + direction * 0.12));
+    this.renderPriceChart();
+  },
+
+  resetPriceChartView() {
+    this.chartVisibleCount = 65;
+    this.chartOffset = 0;
+    this.candleBodyScale = 0.72;
+    this.renderPriceChart();
+  },
+
+  bindPriceChartInteractions() {
+    if (this.chartEventsBound) return;
+    const canvas = document.getElementById('price-chart-canvas');
+    if (!canvas) return;
+    this.chartEventsBound = true;
+    canvas.addEventListener('pointerdown', (ev) => {
+      this.chartDrag = { x: ev.clientX, offset: this.chartOffset };
+      canvas.style.cursor = 'grabbing';
+      try { canvas.setPointerCapture(ev.pointerId); } catch {}
+    });
+    canvas.addEventListener('pointermove', (ev) => {
+      if (!this.chartDrag) return;
+      const rect = canvas.getBoundingClientRect();
+      const step = rect.width / Math.max(1, this.chartVisibleCount);
+      const delta = Math.round((this.chartDrag.x - ev.clientX) / Math.max(step, 1));
+      const state = MarketDataEngine.marketState[this.selectedChartPair];
+      const bars = state?.candles?.[this.selectedChartTF] || [];
+      this.chartOffset = Math.max(0, Math.min(Math.max(0, bars.length - this.chartVisibleCount), this.chartDrag.offset + delta));
+      this.renderPriceChart();
+    });
+    const endDrag = () => { this.chartDrag = null; canvas.style.cursor = 'grab'; };
+    canvas.addEventListener('pointerup', endDrag);
+    canvas.addEventListener('pointercancel', endDrag);
+    canvas.addEventListener('wheel', (ev) => {
+      ev.preventDefault();
+      this.zoomPriceChart(ev.deltaY < 0 ? 1 : -1);
+    }, { passive: false });
   },
 
   setPipelineStage(label, activeStepId) {
@@ -2265,13 +2362,10 @@ const UI = {
     }
 
     if (App.autoTradingRequested || App.isRunning) {
-      const reconnecting = App.feedState === 'RECONNECTING' || MarketDataEngine.feedStatus === 'RECONNECTING' || MarketDataEngine.feedStatus === 'CONNECTING';
-      badge.className = reconnecting
-        ? 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40'
-        : 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 glow-bull';
-      dot.className = reconnecting ? 'w-2 h-2 rounded-full bg-amber-400 animate-pulse' : 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
-      text.textContent = reconnecting ? 'ON · RECONNECTING' : 'ON · LIVE';
-      pulse.className = reconnecting ? 'w-2 h-2 rounded-full bg-amber-400 animate-pulse' : 'w-2 h-2 rounded-full bg-emerald-400 animate-ping';
+      badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 glow-bull';
+      dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
+      text.textContent = App.feedState === 'LIVE' ? 'AUTO RUNNING · LIVE' : 'AUTO ON · RECONNECTING';
+      pulse.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-ping';
       toggleBtn.className = 'px-4 py-2 rounded-lg font-bold text-xs sm:text-sm flex items-center gap-2 transition-all bg-rose-600 hover:bg-rose-500 text-white shadow-md cursor-pointer';
       toggleIcon.textContent = '🔴';
       toggleLabel.textContent = 'STOP AUTO TRADING';
@@ -2287,11 +2381,9 @@ const UI = {
 
     const feedBadge = document.getElementById('feed-status-badge');
     feedBadge.textContent = MarketDataEngine.feedStatus;
-    if (MarketDataEngine.feedStatus === 'RECONNECTING' || MarketDataEngine.feedStatus === 'CONNECTING') {
-      feedBadge.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30 ltr-num';
-    } else if (MarketDataEngine.feedStatus === 'LIVE DATA') {
+    if (MarketDataEngine.feedStatus === 'LIVE DATA') {
       feedBadge.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 ltr-num';
-    } else if (MarketDataEngine.feedStatus === 'MARKET CLOSED' || MarketDataEngine.feedStatus === 'MARKET CLOSED / DISCONNECTED' || MarketDataEngine.feedStatus === 'FEED UNAVAILABLE' || MarketDataEngine.feedStatus === 'FEED DISCONNECTED') {
+    } else if (MarketDataEngine.feedStatus === 'RECONNECTING' || MarketDataEngine.feedStatus === 'MARKET CLOSED' || MarketDataEngine.feedStatus === 'MARKET CLOSED / DISCONNECTED' || MarketDataEngine.feedStatus === 'FEED UNAVAILABLE' || MarketDataEngine.feedStatus === 'FEED DISCONNECTED') {
       feedBadge.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/15 text-amber-400 border border-amber-500/30 ltr-num';
     } else {
       feedBadge.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-800 text-slate-300 border border-slate-700 ltr-num';
@@ -2456,7 +2548,12 @@ const UI = {
       return;
     }
 
-    const candles = state.candles[this.selectedChartTF].slice(-65);
+    const allCandles = state.candles[this.selectedChartTF];
+    const maxOffset = Math.max(0, allCandles.length - this.chartVisibleCount);
+    this.chartOffset = Math.max(0, Math.min(this.chartOffset, maxOffset));
+    const endIndex = allCandles.length - this.chartOffset;
+    const startIndex = Math.max(0, endIndex - this.chartVisibleCount);
+    const candles = allCandles.slice(startIndex, endIndex);
     const snap = IndicatorEngine.computeFullSnapshot(state.candles[this.selectedChartTF]);
 
     document.getElementById('chart-bid').textContent = state.bid.toFixed(state.digits);
@@ -2497,7 +2594,7 @@ const UI = {
     }
 
     const stepX = plotW / candles.length;
-    const candleW = Math.max(2, stepX * 0.62);
+    const candleW = Math.max(1, Math.min(stepX * 0.92, stepX * this.candleBodyScale));
     candles.forEach((c, i) => {
       const x = padLeft + i * stepX + stepX / 2;
       const isBull = c.close >= c.open;
@@ -2900,6 +2997,17 @@ const UI = {
   }
 };
 
+
+window.addEventListener('online', () => {
+  if (App.autoTradingRequested && !App.reconnectInProgress) {
+    if (App.reconnectTimer) {
+      clearTimeout(App.reconnectTimer);
+      App.reconnectTimer = null;
+    }
+    App.startAutoTrading({ retry: true });
+  }
+});
+
 window.onload = () => {
   App.init();
 };
@@ -2907,12 +3015,6 @@ window.onresize = () => {
   UI.renderPriceChart();
   UI.renderEquityChart();
 };
-window.addEventListener('online', () => {
-  if (App.autoTradingRequested && !App.engineState.safetyLock && !App.reconnectInProgress) {
-    if (App.reconnectTimer) { clearTimeout(App.reconnectTimer); App.reconnectTimer = null; }
-    App.startAutoTrading({ retry: true });
-  }
-});
 </script>
 </body>
 </html>
